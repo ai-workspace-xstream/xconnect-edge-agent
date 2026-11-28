@@ -47,6 +47,7 @@ type Options struct {
 	OTelTracesEndpoint  string
 	OTelMetricsEndpoint string
 	DDTraceEnabled      *bool
+	DDAgentURL          string
 	DDAgentHost         string
 	DDAgentPort         string
 }
@@ -139,7 +140,7 @@ func isDDTraceEnabled(opts Options) bool {
 			return false
 		}
 	}
-	host := firstNonEmpty(os.Getenv("DD_TRACE_AGENT_URL"), os.Getenv("DD_AGENT_HOST"), opts.DDAgentHost)
+	host := firstNonEmpty(os.Getenv("DD_TRACE_AGENT_URL"), opts.DDAgentURL, os.Getenv("DD_AGENT_HOST"), opts.DDAgentHost)
 	return host != ""
 }
 
@@ -188,12 +189,61 @@ func setActiveState(provider, service string) {
 	} else {
 		activeService = defaultServiceName
 	}
+	tracingEnabled.Store(provider != ProviderNone)
 }
 
 func getActiveState() (string, string) {
 	stateMu.RLock()
 	defer stateMu.RUnlock()
 	return activeProvider, activeService
+}
+
+func startDDTraceLocked(serviceVersion string, opts Options) (func(context.Context) error, error) {
+	// Ensure dd-trace-go does not treat an initial DD_TRACE_ENABLED=false process env
+	// as a permanent kill-switch when hot-enabling via telemetry.yaml + SIGHUP.
+	if envFlag := strings.ToLower(strings.TrimSpace(os.Getenv("DD_TRACE_ENABLED"))); envFlag == "false" || envFlag == "0" {
+		_ = os.Setenv("DD_TRACE_ENABLED", "true")
+	}
+	svc := DDTraceServiceName(opts)
+	envName := firstNonEmpty(
+		os.Getenv("DD_ENV"),
+		os.Getenv("XCONNECT_ENVIRONMENT"),
+		os.Getenv("OTEL_ENVIRONMENT"),
+		os.Getenv("ENVIRONMENT"),
+		opts.Env,
+		"unknown",
+	)
+	startOpts := []tracer.StartOption{
+		tracer.WithService(svc),
+		tracer.WithEnv(envName),
+	}
+	agentURL := firstNonEmpty(opts.DDAgentURL, os.Getenv("DD_TRACE_AGENT_URL"))
+	if agentURL != "" {
+		startOpts = append(startOpts, tracer.WithAgentURL(agentURL))
+	} else {
+		startOpts = append(startOpts, tracer.WithAgentAddr(DDTraceAgentAddrWithOptions(opts)))
+	}
+	if version := firstNonEmpty(os.Getenv("DD_VERSION"), serviceVersion); version != "" {
+		startOpts = append(startOpts, tracer.WithServiceVersion(version))
+	}
+	if nodeID := strings.TrimSpace(os.Getenv("XCONNECT_NODE_ID")); nodeID != "" {
+		startOpts = append(startOpts, tracer.WithGlobalTag("xconnect.node.id", nodeID))
+	}
+	if proxyDomain := resolveProxyDomain(opts); proxyDomain != "" {
+		startOpts = append(startOpts, tracer.WithGlobalTag("proxy_domain", proxyDomain))
+	}
+	if err := tracer.Start(startOpts...); err != nil {
+		setActiveState(ProviderNone, defaultServiceName)
+		return func(context.Context) error { return nil }, err
+	}
+	ddTracerStarted.Store(true)
+	setActiveState(ProviderDDTrace, svc)
+	return func(context.Context) error {
+		tracer.Stop()
+		ddTracerStarted.Store(false)
+		setActiveState(ProviderNone, defaultServiceName)
+		return nil
+	}, nil
 }
 
 // Init installs telemetry providers using environment configuration.
@@ -203,47 +253,33 @@ func Init(ctx context.Context, serviceVersion string) (func(context.Context) err
 
 // InitWithOptions installs OTel or DDTrace providers from merged config options and env vars.
 func InitWithOptions(ctx context.Context, serviceVersion string, opts Options) (func(context.Context) error, error) {
+	reloadMu.Lock()
+	runtimeBaseOpts = opts
+	runtimeVersion = serviceVersion
+	runtimeShutdowns = nil
+	reloadMu.Unlock()
+
 	provider := ResolveTracingProviderWithOptions(opts)
+	var initShutdown func(context.Context) error
+	var initErr error
+
 	switch provider {
 	case ProviderDDTrace:
-		svc := DDTraceServiceName(opts)
-		envName := firstNonEmpty(
-			os.Getenv("DD_ENV"),
-			os.Getenv("XCONNECT_ENVIRONMENT"),
-			os.Getenv("OTEL_ENVIRONMENT"),
-			os.Getenv("ENVIRONMENT"),
-			opts.Env,
-			"unknown",
-		)
-		startOpts := []tracer.StartOption{
-			tracer.WithService(svc),
-			tracer.WithEnv(envName),
+		reloadMu.Lock()
+		initShutdown, initErr = startDDTraceLocked(serviceVersion, opts)
+		if initErr == nil && initShutdown != nil {
+			runtimeShutdowns = append(runtimeShutdowns, initShutdown)
 		}
-		if strings.TrimSpace(os.Getenv("DD_TRACE_AGENT_URL")) == "" {
-			startOpts = append(startOpts, tracer.WithAgentAddr(DDTraceAgentAddrWithOptions(opts)))
-		}
-		if version := firstNonEmpty(os.Getenv("DD_VERSION"), serviceVersion); version != "" {
-			startOpts = append(startOpts, tracer.WithServiceVersion(version))
-		}
-		if nodeID := strings.TrimSpace(os.Getenv("XCONNECT_NODE_ID")); nodeID != "" {
-			startOpts = append(startOpts, tracer.WithGlobalTag("xconnect.node.id", nodeID))
-		}
-		if proxyDomain := resolveProxyDomain(opts); proxyDomain != "" {
-			startOpts = append(startOpts, tracer.WithGlobalTag("proxy_domain", proxyDomain))
-		}
-		if err := tracer.Start(startOpts...); err != nil {
-			setActiveState(ProviderNone, defaultServiceName)
-			return func(context.Context) error { return nil }, err
-		}
-		setActiveState(ProviderDDTrace, svc)
-		return func(context.Context) error {
-			tracer.Stop()
-			setActiveState(ProviderNone, defaultServiceName)
-			return nil
-		}, nil
+		reloadMu.Unlock()
 
 	case ProviderOTel:
-		return initOTel(ctx, serviceVersion, opts)
+		initShutdown, initErr = initOTel(ctx, serviceVersion, opts)
+		if initErr == nil && initShutdown != nil {
+			otelStarted.Store(true)
+			reloadMu.Lock()
+			runtimeShutdowns = append(runtimeShutdowns, initShutdown)
+			reloadMu.Unlock()
+		}
 
 	default:
 		setActiveState(ProviderNone, defaultServiceName)
@@ -252,8 +288,24 @@ func InitWithOptions(ctx context.Context, serviceVersion string, opts Options) (
 		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{}, propagation.Baggage{},
 		))
-		return func(context.Context) error { return nil }, nil
 	}
+
+	return func(shutdownCtx context.Context) error {
+		reloadMu.Lock()
+		fns := append([]func(context.Context) error(nil), runtimeShutdowns...)
+		runtimeShutdowns = nil
+		reloadMu.Unlock()
+		var shutdownErr error
+		for i := len(fns) - 1; i >= 0; i-- {
+			if fns[i] != nil {
+				shutdownErr = errors.Join(shutdownErr, fns[i](shutdownCtx))
+			}
+		}
+		otelStarted.Store(false)
+		ddTracerStarted.Store(false)
+		setActiveState(ProviderNone, defaultServiceName)
+		return shutdownErr
+	}, initErr
 }
 
 func initOTel(ctx context.Context, serviceVersion string, opts Options) (func(context.Context) error, error) {

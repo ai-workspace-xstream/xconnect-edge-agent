@@ -34,6 +34,9 @@ type Span struct {
 
 // StartSpan starts a span on whichever tracing backend (OTel or DDTrace) is active.
 func StartSpan(ctx context.Context, operation string) (context.Context, *Span) {
+	if !IsTracingEnabled() {
+		return ctx, &Span{}
+	}
 	provider, _ := getActiveState()
 	switch provider {
 	case ProviderOTel:
@@ -134,24 +137,43 @@ func (s *Span) End() {
 	}
 }
 
-// WrapHTTPClient instruments an outbound http.Client with OTel or DDTrace according to the active provider.
-func WrapHTTPClient(client *http.Client) *http.Client {
-	if client == nil {
-		client = &http.Client{}
+type dynamicTransport struct {
+	base http.RoundTripper
+	otel http.RoundTripper
+}
+
+func (d *dynamicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !IsTracingEnabled() {
+		return d.base.RoundTrip(req)
 	}
 	provider, svc := getActiveState()
 	switch provider {
 	case ProviderOTel:
-		base := client.Transport
-		if base == nil {
-			base = http.DefaultTransport
-		}
-		cloned := *client
-		cloned.Transport = otelhttp.NewTransport(base)
-		return &cloned
+		return d.otel.RoundTrip(req)
 	case ProviderDDTrace:
-		return httptrace.WrapClient(client, httptrace.WithService(svc))
+		return httptrace.WrapRoundTripper(d.base, httptrace.WithService(svc)).RoundTrip(req)
 	default:
+		return d.base.RoundTrip(req)
+	}
+}
+
+// WrapHTTPClient instruments an outbound http.Client with a lock-free dynamic transport
+// that follows live telemetry.yaml / SIGHUP toggles without restarting the agent.
+func WrapHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = &http.Client{}
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if _, already := base.(*dynamicTransport); already {
 		return client
 	}
+	cloned := *client
+	cloned.Transport = &dynamicTransport{
+		base: base,
+		otel: otelhttp.NewTransport(base),
+	}
+	return &cloned
 }
