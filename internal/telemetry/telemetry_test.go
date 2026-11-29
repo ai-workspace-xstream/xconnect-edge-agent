@@ -96,20 +96,24 @@ func TestDDTraceAgentAddr(t *testing.T) {
 func TestWrapHTTPClientAndSpanLifecycle(t *testing.T) {
 	setActiveState(ProviderNone, defaultServiceName)
 	base := &http.Client{}
-	if got := WrapHTTPClient(base); got != base {
-		t.Fatalf("ProviderNone should return client unchanged")
+	wrappedNone := WrapHTTPClient(base)
+	if wrappedNone.Transport == nil {
+		t.Fatalf("WrapHTTPClient should install dynamicTransport for live hot reload")
+	}
+	if IsTracingEnabled() {
+		t.Fatalf("ProviderNone should leave IsTracingEnabled() == false")
 	}
 
 	setActiveState(ProviderOTel, "edge.example.test")
 	wrappedOTel := WrapHTTPClient(&http.Client{})
-	if wrappedOTel.Transport == nil {
-		t.Fatalf("ProviderOTel expected otelhttp transport")
+	if wrappedOTel.Transport == nil || !IsTracingEnabled() {
+		t.Fatalf("ProviderOTel expected active dynamic transport")
 	}
 
 	setActiveState(ProviderDDTrace, "edge.example.test")
 	wrappedDD := WrapHTTPClient(&http.Client{})
-	if wrappedDD.Transport == nil {
-		t.Fatalf("ProviderDDTrace expected ddtrace transport")
+	if wrappedDD.Transport == nil || !IsTracingEnabled() {
+		t.Fatalf("ProviderDDTrace expected active dynamic transport")
 	}
 
 	ctx, sp := StartSpan(context.Background(), "test.op")

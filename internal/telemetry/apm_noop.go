@@ -31,9 +31,20 @@ type Options struct {
 	OTelTracesEndpoint  string
 	OTelMetricsEndpoint string
 	DDTraceEnabled      *bool
+	DDAgentURL          string
 	DDAgentHost         string
 	DDAgentPort         string
 }
+
+type FileConfig struct{}
+
+func IsTracingEnabled() bool                                                 { return false }
+func SetTracingEnabled(bool)                                                 {}
+func ActiveProvider() string                                                 { return ProviderNone }
+func LoadFileConfig(string) (*FileConfig, error)                             { return nil, nil }
+func MergeFileConfig(base Options, _ *FileConfig) Options                    { return base }
+func ReloadFromFile(string) (bool, string, error)                            { return false, ProviderNone, nil }
+func WatchFile(context.Context, string, func(bool, string, error)) error     { return nil }
 
 // KeyValue represents a generic telemetry span attribute.
 type KeyValue struct {

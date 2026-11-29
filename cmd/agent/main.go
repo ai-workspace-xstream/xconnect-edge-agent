@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +26,7 @@ var (
 
 func main() {
 	configPath := flag.String("config", "account-agent.yaml", "path to configuration file")
+	telemetryConfigPathFlag := flag.String("telemetry-config", "", "path to hot-reloadable telemetry.yaml (defaults to TELEMETRY_CONFIG_PATH or sibling telemetry.yaml)")
 	managedConfig := flag.Bool("managed-config", false, "load the provisioned configuration snapshot alongside the bootstrap file")
 	showVersion := flag.Bool("v", false, "print version information and exit")
 	flag.Parse()
@@ -41,7 +43,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	telPath := resolveTelemetryConfigPath(*telemetryConfigPathFlag, *configPath)
 	telOpts := buildTelemetryOptions(configs)
+	if fc, loadErr := telemetry.LoadFileConfig(telPath); loadErr != nil {
+		logger.Warn("failed to load telemetry.yaml; using base telemetry options", "path", telPath, "err", loadErr)
+	} else if fc != nil {
+		telOpts = telemetry.MergeFileConfig(telOpts, fc)
+	}
 	shutdownTelemetry, telemetryErr := telemetry.InitWithOptions(context.Background(), gitCommit, telOpts)
 	if telemetryErr != nil {
 		logger.Warn("telemetry exporter initialization failed; continuing without export", "err", telemetryErr)
@@ -57,6 +65,37 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	// Hot-reload tracing via fsnotify watcher on telemetry.yaml and SIGHUP (zero tunnel restarts).
+	if telPath != "" {
+		if watchErr := telemetry.WatchFile(ctx, telPath, func(enabled bool, provider string, reloadErr error) {
+			if reloadErr != nil {
+				logger.Warn("telemetry hot-reload via fsnotify failed", "path", telPath, "err", reloadErr)
+				return
+			}
+			logger.Info("telemetry hot-reloaded via fsnotify", "path", telPath, "enabled", enabled, "provider", provider)
+		}); watchErr != nil {
+			logger.Warn("telemetry.yaml watcher unavailable; SIGHUP reload remains active", "path", telPath, "err", watchErr)
+		}
+	}
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sighupCh:
+				enabled, provider, reloadErr := telemetry.ReloadFromFile(telPath)
+				if reloadErr != nil {
+					logger.Warn("telemetry hot-reload via SIGHUP failed", "path", telPath, "err", reloadErr)
+					continue
+				}
+				logger.Info("telemetry hot-reloaded via SIGHUP", "path", telPath, "enabled", enabled, "provider", provider)
+			}
+		}
+	}()
 
 	if len(configs) == 1 {
 		cfg := configs[0]
@@ -110,6 +149,19 @@ func main() {
 	}
 
 	logger.Info("agent shutdown complete")
+}
+
+func resolveTelemetryConfigPath(flagValue, configPath string) string {
+	if v := strings.TrimSpace(flagValue); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("TELEMETRY_CONFIG_PATH")); v != "" {
+		return v
+	}
+	if dir := filepath.Dir(strings.TrimSpace(configPath)); dir != "" && dir != "." {
+		return filepath.Join(dir, "telemetry.yaml")
+	}
+	return "telemetry.yaml"
 }
 
 func buildTelemetryOptions(configs []*config.Config) telemetry.Options {
