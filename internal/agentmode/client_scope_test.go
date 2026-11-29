@@ -20,6 +20,7 @@ func TestScopedSnapshotAdmission(t *testing.T) {
 		{"plus", "plus", "", `,"scope":{"resourceClass":"plus"}`, true},
 		{"pro", "pro", "", `,"scope":{"resourceClass":"pro"}`, true},
 		{"single public node", "shared", "", `,"scope":{"resourceClass":"shared"}`, true},
+		{"custom with controller metadata", "custom", "", `,"scope":{"resourceClass":"custom","emailPolicy":"allowlist","emailDigest":"abc123","customAllowFree":true}`, true},
 		{"team", "team", "team-a", `,"scope":{"resourceClass":"team","teamId":"team-a"}`, true},
 		{"other team", "team", "team-a", `,"scope":{"resourceClass":"team","teamId":"team-b"}`, false},
 		{"shared cannot broaden free", "free", "", `,"scope":{"resourceClass":"shared"}`, false},
