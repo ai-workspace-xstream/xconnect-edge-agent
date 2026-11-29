@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -177,11 +178,22 @@ func (c *Client) ListClients(ctx context.Context) (agentproto.ClientListResponse
 			if !valid {
 				return agentproto.ClientListResponse{}, errors.New("invalid controller team enrollment snapshot; refusing Xray synchronization")
 			}
-		} else if c.scope.ResourceClass != "" && (payload.Scope == nil || *payload.Scope != c.scope) {
+		} else if c.scope.ResourceClass != "" && (payload.Scope == nil || payload.Scope.ResourceClass != c.scope.ResourceClass || payload.Scope.TeamID != c.scope.TeamID) {
 			if payload.Scope == nil {
 				return agentproto.ClientListResponse{}, fmt.Errorf("controller user scope missing; expected resourceClass=%q teamId=%q; refusing Xray synchronization", c.scope.ResourceClass, c.scope.TeamID)
 			}
 			return agentproto.ClientListResponse{}, fmt.Errorf("controller user scope mismatched; expected resourceClass=%q teamId=%q, received resourceClass=%q teamId=%q; check agent resourceClass and enrolled controller credential scope (pool name does not select scope); refusing Xray synchronization", c.scope.ResourceClass, c.scope.TeamID, payload.Scope.ResourceClass, payload.Scope.TeamID)
+		}
+		if payload.Scope != nil && (payload.Scope.EmailPolicy != c.scope.EmailPolicy || payload.Scope.EmailDigest != c.scope.EmailDigest || payload.Scope.CustomAllowFree != c.scope.CustomAllowFree) {
+			slog.Warn("controller scope metadata differs from local agent config; using controller snapshot",
+				"resourceClass", payload.Scope.ResourceClass,
+				"expectedEmailPolicy", c.scope.EmailPolicy,
+				"receivedEmailPolicy", payload.Scope.EmailPolicy,
+				"expectedEmailDigest", c.scope.EmailDigest,
+				"receivedEmailDigest", payload.Scope.EmailDigest,
+				"expectedCustomAllowFree", c.scope.CustomAllowFree,
+				"receivedCustomAllowFree", payload.Scope.CustomAllowFree,
+			)
 		}
 		return payload, nil
 	}
