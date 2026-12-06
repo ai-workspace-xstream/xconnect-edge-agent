@@ -44,13 +44,15 @@ func TestWatchUserConfigEvents(t *testing.T) {
 	}
 }
 
-func TestUserConfigSyncIntervalCapsFallbackAtThirtySeconds(t *testing.T) {
+func TestUserConfigSyncIntervalHonorsConfiguredInterval(t *testing.T) {
 	for _, tc := range []struct {
 		configured time.Duration
 		want       time.Duration
 	}{
 		{configured: 0, want: 30 * time.Second},
-		{configured: time.Minute, want: 30 * time.Second},
+		{configured: -time.Second, want: 30 * time.Second},
+		{configured: time.Minute, want: time.Minute},
+		{configured: 5 * time.Minute, want: 5 * time.Minute},
 		{configured: 10 * time.Second, want: 10 * time.Second},
 	} {
 		if got := userConfigSyncInterval(tc.configured); got != tc.want {

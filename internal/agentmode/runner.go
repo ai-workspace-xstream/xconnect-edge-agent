@@ -221,8 +221,9 @@ func Run(ctx context.Context, opts Options) error {
 			syncers = append(syncers, syncer)
 		}
 
-		// Controller events are the primary trigger. User state is fully reconciled
-		// at least every 30 seconds when the stream misses an event or disconnects.
+		// Controller events are the primary trigger. User state is reconciled on the
+		// configured syncInterval (defaulting to 30s when unset) if the stream
+		// misses an event or disconnects.
 		go runUserConfigEventWatcher(ctx, client, syncers, logger)
 	}
 
@@ -254,7 +255,7 @@ func Run(ctx context.Context, opts Options) error {
 
 func userConfigSyncInterval(configured time.Duration) time.Duration {
 	const fallback = 30 * time.Second
-	if configured <= 0 || configured > fallback {
+	if configured <= 0 {
 		return fallback
 	}
 	return configured
