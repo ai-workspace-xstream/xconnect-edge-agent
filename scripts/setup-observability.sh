@@ -133,13 +133,19 @@ ANSIBLE_CONFIG="$work_dir/ansible.cfg" ansible-playbook \
     --inventory "$work_dir/inventory.json" --limit "$AGENT_PROXY_DOMAIN" \
     --extra-vars "@$work_dir/vars.json"
 
-for service in xconnect-edge-agent xray xray-tcp caddy blackbox vector xray-exporter-xhttp xray-exporter-tcp; do
+for service in xconnect-edge-agent xconnect-proxy-xray blackbox vector; do
     systemctl is-active --quiet "$service" || {
         echo "Required service is not active: $service" >&2
         exit 1
     }
     printf "PASS service %s\n" "$service"
 done
+if systemctl is-active --quiet fluxgate || systemctl is-active --quiet caddy || systemctl is-active --quiet haproxy; then
+    printf "PASS ingress service\n"
+else
+    echo "Required ingress service is not active (fluxgate, caddy, or haproxy)." >&2
+    exit 1
+fi
 if systemctl is-active --quiet xconnect-host-metrics; then
     printf "PASS service xconnect-host-metrics\n"
 elif systemctl is-active --quiet node-exporter && systemctl is-active --quiet process-exporter; then
