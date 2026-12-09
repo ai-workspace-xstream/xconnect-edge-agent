@@ -9,6 +9,7 @@ This `docs/` directory now has a bilingual canonical layer for the current repos
 - Coverage checklist / 覆盖检查矩阵: `docs/DOC_COVERAGE.md`
 - English index / 英文入口: `docs/en/README.md`
 - 中文入口 / Chinese index: `docs/zh/README.md`
+- 边缘节点服务关系与运维参考: [中文文档](zh/edge-node-service-relationships.md)
 
 ## Canonical Bilingual Pages / 双语规范页
 
